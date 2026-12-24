@@ -91,7 +91,10 @@ class Store:
             return list(rows)
 
         ops = {
-            "eq":  lambda a, b: str(a) == b,
+            # Booleans arrive as true/false from PostgREST filters but
+            # stringify as True/False in Python.
+            "eq":  lambda a, b: str(a) == b or (
+                isinstance(a, bool) and str(a).lower() == str(b).lower()),
             "neq": lambda a, b: str(a) != b,
             "gt":  lambda a, b: float(a or 0) >  float(b),
             "gte": lambda a, b: float(a or 0) >= float(b),
@@ -101,6 +104,9 @@ class Store:
             # Without it here an ilike filter was silently ignored in the
             # in-memory store, so a lookup returned every row instead of the
             # one it asked for.
+            # in.(a,b,"c") — used by the repeat-signal lookup.
+            "in": lambda a, b: str(a) in {
+                v.strip().strip('"') for v in b.strip()[1:-1].split(",")},
             "ilike": lambda a, b: (
                 str(a or "").lower() == b.lower() if "*" not in b
                 else __import__("fnmatch").fnmatch(str(a or "").lower(),
@@ -213,12 +219,19 @@ class Store:
         window = (minutes if minutes is not None
                   else config.REALERT_COOLDOWN_MINUTES)
         cutoff = time.time() - window * 60
-        rows = self.select("signals", {
+        params = {
             "select": "ca,alerted_at",
             "alerted_at": f"gte.{cutoff}",
             "order": "alerted_at.desc",
             "limit": "500",
-        })
+        }
+        # Only rows that were actually sent start the cooldown. Rows recorded
+        # without an alert (below the floor, muted, filtered, or a failed
+        # send) used to count too, so a token that was merely tracked went
+        # quiet for three hours and could not alert when it later qualified.
+        if config.REALERT_COOLDOWN_SENT_ONLY:
+            params["alert_sent"] = "eq.true"
+        rows = self.select("signals", params)
         out: dict[str, float] = {}
         for r in rows:
             ca = r.get("ca")
@@ -416,16 +429,113 @@ class Store:
             "closed_at":  time.time(),
         })
 
-    def mark_watch_event(self, ca: str, event: str, pnl: float):
-        """Record a fired watch event so it does not repeat every cycle."""
-        return self.insert("watch_events", {
-            "ca": ca, "event": event, "pnl": pnl, "fired_at": time.time(),
-        })
+    # watch_events.signal_id arrives with migrations/001_watch_events_signal_id.sql.
+    # Until it is applied the column does not exist, and the watcher keeps
+    # the old per-token behaviour rather than failing.
+    _signal_events: Optional[bool] = None
 
-    def fired_watch_events(self, ca: str) -> set[str]:
+    def signal_events_supported(self) -> bool:
+        if not self.live:
+            return True
+        if self._signal_events is None:
+            res = self._req("GET", "watch_events",
+                            params={"select": "signal_id", "limit": "1"})
+            self._signal_events = res is not None
+            if not self._signal_events:
+                log.warning("watch_events.signal_id missing — events stay keyed "
+                            "by token. Apply migrations/001_watch_events_signal_id.sql")
+        return self._signal_events
+
+    def mark_watch_event(self, ca: str, event: str, pnl: float,
+                         signal_id: Optional[int] = None):
+        """Record a fired watch event so it does not repeat every cycle."""
+        row = {"ca": ca, "event": event, "pnl": pnl, "fired_at": time.time()}
+        if signal_id is not None and self.signal_events_supported():
+            row["signal_id"] = signal_id
+        return self.insert("watch_events", row)
+
+    def fired_watch_events(self, ca: str, signal_id: Optional[int] = None,
+                           since: Optional[float] = None) -> set[str]:
+        """
+        Events already fired for this position.
+
+        Keyed by signal when the migration is applied, so a later signal on
+        the same token starts clean instead of inheriting the earlier
+        signal's TP and stop events. Events written before the migration
+        have no signal_id; those fired after this position opened still
+        belong to it and are included.
+        """
+        if signal_id is None or not self.signal_events_supported():
+            rows = self.select("watch_events",
+                               {"select": "event", "ca": f"eq.{ca}",
+                                "limit": "50"})
+            return {r.get("event") for r in rows if r.get("event")}
         rows = self.select("watch_events",
-                           {"select": "event", "ca": f"eq.{ca}", "limit": "50"})
-        return {r.get("event") for r in rows if r.get("event")}
+                           {"select": "event,signal_id,fired_at",
+                            "ca": f"eq.{ca}", "limit": "200"})
+        out = set()
+        for r in rows:
+            if not r.get("event"):
+                continue
+            sid = r.get("signal_id")
+            if sid is not None and str(sid) == str(signal_id):
+                out.add(r["event"])
+            elif sid is None and since is not None \
+                    and float(r.get("fired_at") or 0) >= float(since):
+                out.add(r["event"])
+        return out
+
+    def recently_recorded_unsent(self, minutes: Optional[int] = None) -> set:
+        """
+        Tokens recorded WITHOUT an alert inside the cooldown window.
+
+        Since unsent rows no longer start the re-alert cooldown, a token
+        that keeps failing would be recorded again on every scan. This set
+        lets the scanner skip writing a duplicate unsent row while still
+        re-evaluating the token, so it can alert later if it qualifies.
+        """
+        window = (minutes if minutes is not None
+                  else config.REALERT_COOLDOWN_MINUTES)
+        cutoff = time.time() - window * 60
+        try:
+            rows = self.select("signals", {
+                "select": "ca", "alerted_at": f"gte.{cutoff}",
+                "alert_sent": "eq.false", "limit": "2000"})
+        except Exception as e:
+            log.warning("unsent lookup failed: %s", e)
+            return set()
+        return {r.get("ca") for r in rows if r.get("ca")}
+
+    def prior_signal_counts(self, cas: list[str]) -> dict[str, int]:
+        """
+        {ca: number of alerts already SENT for it}.
+
+        Only sent alerts count. A token recorded earlier without an alert
+        (below the floor, muted, filtered) and alerted later won 10% (n=40),
+        while a repeat of a token that was already alerted won 4.3% (n=588).
+
+        Used by the repeat-signal filter. A lookup failure leaves that token
+        out of the result, and an unknown history does not exclude it.
+        """
+        out: dict[str, int] = {}
+        cas = [c for c in dict.fromkeys(cas) if c]
+        for i in range(0, len(cas), 50):
+            chunk = cas[i:i + 50]
+            quoted = ",".join('"' + c.replace('"', '') + '"' for c in chunk)
+            try:
+                rows = self.select("signals", {
+                    "select": "ca", "ca": f"in.({quoted})",
+                    "alert_sent": "eq.true", "limit": "10000"})
+            except Exception as e:
+                log.warning("prior signal lookup failed: %s", e)
+                continue
+            for c in chunk:
+                out.setdefault(c, 0)
+            for r in rows:
+                ca = r.get("ca")
+                if ca in out:
+                    out[ca] += 1
+        return out
 
     # ── watchlist ─────────────────────────────────────────────────
     # Tokens rejected only for being too young. Discovery surfaces pools

@@ -35,6 +35,18 @@ logging.basicConfig(
 )
 log = logging.getLogger("surgeon.scan")
 
+# Tokens already recorded without an alert inside the cooldown window.
+_RECENT_UNSENT: set = set()
+
+
+def _record_unsent(ev, adapter, ca: str, reason: str) -> bool:
+    """Record a tracked-but-not-sent signal once per cooldown window."""
+    if ca in _RECENT_UNSENT:
+        return False
+    store.record_signal(ev, adapter, sent_ok=False, send_error=reason)
+    _RECENT_UNSENT.add(ca)
+    return True
+
 # Cap per chain per scan so a burst of launches cannot flood the watchlist.
 MAX_PARK_PER_SCAN = 60
 # Ceiling per chain. Inflow far exceeds re-check throughput, so without this
@@ -144,6 +156,14 @@ def _worth_parking(tier_result, market) -> bool:
     return True
 
 
+def _not_sent_reason(ev, default: str) -> str:
+    """Why a tracked signal did not go out, for the send_error column."""
+    fails = getattr(ev, "filter_failures", None)
+    if ev.should_track and fails:
+        return ("filtered:" + ";".join(fails))[:200]
+    return default
+
+
 def revisit_watchlist(social_counts: dict[str, int], dry_run: bool,
                       already: dict[str, float],
                       macro: str = "NEUTRAL") -> dict[str, int]:
@@ -217,19 +237,21 @@ def revisit_watchlist(social_counts: dict[str, int], dry_run: bool,
                 ev = scoring.evaluate(
                     market, safety, chain,
                     social_channels=social_counts.get(ca.lower(), 0),
-                    smart_wallets=smartmoney.recent_buys(chain, store).get(ca, 0),
+                    smart_wallets=smartmoney.recent_buys(chain, store).get(ca, smartmoney.recent_buys(chain, store).get(ca.lower(), 0)),
                     macro=macro,
                     hot_meta=meta_mod.hot_terms(store))
                 ev.from_watchlist = True
+                ev.prior_signals = store.prior_signal_counts([ca]).get(ca)
                 if not ev.should_track:
                     store.bump_check(ca, int(row.get("checks") or 0))
                     outcomes["low_conviction"] += 1
                     continue
                 if not ev.should_alert:
                     already[ca] = time.time()
-                    store.record_signal(
-                        ev, adapter, sent_ok=False,
-                        send_error=f"below_floor:{ev.conviction.score}")
+                    _record_unsent(
+                        ev, adapter, ca,
+                        _not_sent_reason(
+                            ev, f"below_floor:{ev.conviction.score}"))
                     store.drop_from_watchlist(ca)
                     outcomes["tracked_only"] = outcomes.get("tracked_only", 0) + 1
                     continue
@@ -241,7 +263,14 @@ def revisit_watchlist(social_counts: dict[str, int], dry_run: bool,
                          float(row.get("_age_now") or market.age_hours))
 
                 sent_ok, send_error = False, ""
-                if dry_run:
+                blocked, why = portfolio_blocked()
+                if blocked:
+                    # Revivals skipped the position cap that the main scan
+                    # respects. Muted, not dropped: it stays tracked.
+                    send_error = f"muted:{why}"
+                    log.info("[%s] revived %s muted: %s", chain,
+                             market.symbol, why)
+                elif dry_run:
                     send_error = "dry_run"
                 else:
                     res = alerts.send_signal(ev, adapter)
@@ -254,11 +283,17 @@ def revisit_watchlist(social_counts: dict[str, int], dry_run: bool,
                 # Mark it handled either way. Recording only on a successful
                 # send meant a dry run could revive a token and then signal
                 # the same token again minutes later in the same pass.
+                if blocked:
+                    # Leave it parked and unrecorded so it is looked at
+                    # again once the cap frees up, rather than lost.
+                    outcomes["muted"] = outcomes.get("muted", 0) + 1
+                    continue
                 already[ca] = time.time()
                 store.record_signal(ev, adapter, sent_ok=sent_ok,
                                     send_error=send_error)
                 store.drop_from_watchlist(ca)
-                revived[chain] = revived.get(chain, 0) + 1
+                if not blocked:
+                    revived[chain] = revived.get(chain, 0) + 1
                 outcomes["revived"] += 1
             except Exception as e:
                 log.warning("recheck %s failed: %s", ca[:12], e)
@@ -347,12 +382,13 @@ def scan_social_calls(dry_run: bool, already: dict[str, float],
                 ev = scoring.evaluate(
                     market, safety, chain,
                     social_channels=weighted,
-                    smart_wallets=smart.get(ca, 0),
+                    smart_wallets=smart.get(ca, smart.get(ca.lower(), 0)),
                     macro=macro, hot_meta=hot_meta,
                     tiers=("first_moon", "second_moon", "boosted",
                            "social_call"),
                 )
                 ev.called_by = sorted(channel_set)
+                ev.prior_signals = store.prior_signal_counts([ca]).get(ca)
                 stats["evaluated"] += 1
 
                 if not ev.should_track:
@@ -369,8 +405,13 @@ def scan_social_calls(dry_run: bool, already: dict[str, float],
                 # predated the column rather than having taken a route that
                 # never set it.
                 sent_ok, send_error = False, ""
+                blocked, why = portfolio_blocked()
                 if not ev.should_alert:
-                    send_error = f"below_floor:{ev.conviction.score}"
+                    send_error = _not_sent_reason(
+                        ev, f"below_floor:{ev.conviction.score}")
+                elif blocked:
+                    # Channel calls skipped the position cap too.
+                    send_error = f"muted:{why}"
                 elif dry_run:
                     send_error = "dry_run"
                 else:
@@ -381,11 +422,14 @@ def scan_social_calls(dry_run: bool, already: dict[str, float],
                         log.warning("[%s] SEND FAILED for called %s "
                                     "(%d/100): %s", chain, market.symbol,
                                     ev.conviction.score, send_error)
-                if ev.should_alert:
+                if ev.should_alert and not blocked:
                     stats["alerted"] += 1
                 already[ca] = time.time()
-                store.record_signal(ev, adapter, sent_ok=sent_ok,
-                                    send_error=send_error)
+                if sent_ok or (dry_run and ev.should_alert and not blocked):
+                    store.record_signal(ev, adapter, sent_ok=sent_ok,
+                                        send_error=send_error)
+                else:
+                    _record_unsent(ev, adapter, ca, send_error)
 
             except Exception as e:
                 log.warning("social call %s failed: %s", str(ca)[:12], e)
@@ -576,11 +620,12 @@ def scan_chain(chain: str, social_counts: dict[str, float],
             ev = scoring.evaluate(
                 market, safety, chain,
                 social_channels=social_counts.get(ca.lower(), 0),
-                smart_wallets=smart.get(ca, 0),
+                smart_wallets=smart.get(ca, smart.get(ca.lower(), 0)),
                 macro=macro,
                 hot_meta=hot_meta,
             )
             run.evaluated += 1
+            ev.prior_signals = store.prior_signal_counts([ca]).get(ca)
 
             if not ev.should_track:
                 run.reject(ev.rejected_by or "unknown")
@@ -610,13 +655,13 @@ def scan_chain(chain: str, social_counts: dict[str, float],
                 # removed while the position cap quietly silenced a token
                 # that ran +5,072%.
                 reason = (f"muted:{mute_reason or 'unknown'}" if alerts_muted
-                          else f"below_floor:{ev.conviction.score}")
+                          else _not_sent_reason(
+                              ev, f"below_floor:{ev.conviction.score}"))
                 log.info("[%s] track %s (%s) %s %d/100",
                          chain, market.name, market.symbol,
                          ev.tier.tier, ev.conviction.score)
                 already[ca] = time.time()
-                store.record_signal(ev, adapter, sent_ok=False,
-                                    send_error=reason)
+                _record_unsent(ev, adapter, ca, reason)
                 continue
 
             log.info("[%s] SIGNAL %s (%s) %s %d/100 — %s",
@@ -727,6 +772,8 @@ def main() -> int:
     hot_meta = meta_mod.hot_terms(store)
     social_counts = refresh_social() if args.social else load_social_counts()
     already = store.recently_alerted()
+    _RECENT_UNSENT.clear()
+    _RECENT_UNSENT.update(store.recently_recorded_unsent())
     if already:
         log.info("%d tokens inside re-alert cooldown", len(already))
 

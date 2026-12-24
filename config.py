@@ -307,6 +307,9 @@ SAFETY = {
     # matching where the trenches say serious traders stop looking — it sits
     # far above King's caution range so the graded warnings do the work.
     "max_top_holder_pct":   20.0,
+    # Apply the top-holder and top-10 hard rejects on EVM too. On graded EVM
+    # signals with a reading, a top holder above 20% won 3.3% (n=122).
+    "evm_holder_hard_reject": True,
     "max_top10_pct":        50.0,
     "max_creator_holds_pct": 20.0,
     "min_holder_count":      10,
@@ -816,3 +819,74 @@ WATCH = {
 # just because the token is already being tracked — that bug cost us
 # every second-moon signal in v1.
 REALERT_COOLDOWN_MINUTES = 180
+# Count only alerts that were actually sent. Below-floor, muted and
+# filtered rows are still recorded, but they no longer silence the token.
+REALERT_COOLDOWN_SENT_ONLY = True
+
+
+# ── ALERT SELECTION FILTERS ───────────────────────────────────────
+# Applied to every alert path (main scan, watchlist revivals, channel
+# calls) inside Evaluation.should_alert, AFTER the existing tier,
+# safety and conviction gates. A filtered signal is still recorded and
+# watched, exactly like a below-floor one, so the outcome data keeps
+# building and every rule here can be re-judged later.
+#
+# Evidence: 42,874 graded signals, 14 Aug - 24 Dec 2026. "Win" is the
+# strict grade (WIN / BIG_WIN / MOON). Baseline for alerted signals:
+# 8.6% overall, 12.3% in December.
+#
+# Missing data: a rule is only applied when its input was actually
+# reported. The market parsers turn an absent volume into 0.0 and absent
+# trade counts into 0, so a zero 5m volume or zero 5m trades counts as
+# "no reading" here and does NOT exclude — absence is not a reading.
+# Set the matching *_on_missing to True to fail closed instead.
+ALERT_FILTERS = {
+    "enabled": True,
+
+    # -- hard exclusions: groups that rarely win --------------------
+    # No trades at all in the last 5 minutes: 1.0% win (n=313).
+    "block_no_trades_5m":      True,
+    # Under $500 traded in the last 5 minutes: 2.9% win (n=548 alerted);
+    # 3.6% in December (n=55). At $1,000 the December bucket already wins
+    # 13.6%, so the line stays at $500.
+    "min_volume_5m":           500,
+    "low_volume_5m_on_missing": False,
+    # 97%+ of 5m trades are buys: 5.3% win, 45% rugged (n=1,932);
+    # December 2.5% win, 66.9% rugged (n=484). All buys and no sells is
+    # treated as 100%.
+    "max_buy_share_5m":        0.97,
+    # Channel calls: social_call tier won 2.0% (n=788), 0 of 36 in
+    # December. Signals whose social_channels > 0 won 1.3-4.3%.
+    "block_channel_calls":     True,
+    # Second and later signals on the same token: 4.0%, 3.1%, 1.8%.
+    # December: 2.5%, 0%, 2.7%.
+    "block_repeat_signals":    True,
+    # Tokens 3h or older: 5.3% (3-6h), 4.1% (6-24h), 1.6% (24h+).
+    "max_age_hours":           3.0,
+    # Venues that mostly rug. pons-v2 67.9% rugged, 3.6% win (n=1,642);
+    # uniswap-v4-bsc 0 wins, 89.4% rugged (n=104);
+    # pancakeswap-infinity-clmm 0 wins, 95.6% rugged (n=68);
+    # raydium-launchlab 5.3% win, 80.7% rugged (n=57);
+    # stonkfun 0 wins, 77.8% rugged (n=27).
+    "blocked_venues": ("pons-v2", "uniswap-v4-bsc",
+                       "pancakeswap-infinity-clmm", "raydium-launchlab",
+                       "stonkfun"),
+    # Tokenised stocks and ETFs, matched on the token NAME (not price:
+    # plenty of memecoins trade above $1). 312 graded, 5.1% win.
+    "blocked_name_patterns":   (r"tokeni[sz]ed", r"xstock", r"bstocks",
+                                r"\bETF\b"),
+    # Liquidity at least 1.5x FDV: 6.6% win, 49% rugged; December 3.6%
+    # win, 64% rugged.
+    "max_liquidity_fdv_ratio_hard": 1.5,
+
+    # -- selection: keep the signals with the best odds --------------
+    # Volume acceleration = volume_5m * 288 / volume_24h, i.e. the last
+    # 5 minutes against the token's 24h average pace. Unknown (5m or 24h
+    # volume not reported) does not exclude.
+    "min_volume_accel":        70,
+    "accel_on_missing":        False,
+    # Liquidity below FDV. With accel >= 70 this held up after the
+    # mid-November fade, unlike the earlier rule that also required
+    # liquidity >= $40k (December 14.3%). No liquidity floor is used.
+    "max_liquidity_fdv_ratio": 1.0,
+}

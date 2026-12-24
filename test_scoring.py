@@ -82,7 +82,9 @@ STRUK_SAFETY = SafetyReport(
 STRONG = TokenMarket(
     ca="Abc1", chain="solana", name="Neural Agent", symbol="NAGENT",
     liquidity_usd=48000, fdv=280000, volume_24h=520000, volume_1h=180000,
-    volume_5m=22000, change_24h=240.0, change_1h=140.0, change_5m=18.0,
+    # volume_5m raised from 22,000 so the fixture clears the volume
+    # acceleration floor (70x) added with the alert selection filters.
+    volume_5m=150000, change_24h=240.0, change_1h=140.0, change_5m=18.0,
     buys_5m=210, sells_5m=64, age_hours=0.9, age_known=True, dex="raydium")
 STRONG_SAFETY = SafetyReport(
     ca="Abc1", chain="solana", sources=["rugcheck"], top_holder_pct=6.2,
@@ -829,7 +831,7 @@ def test_alert_threshold():
 
     m = TokenMarket(ca="t", chain="solana", name="Mid", symbol="MID",
                     liquidity_usd=22000, fdv=70000, market_cap=70000,
-                    volume_24h=90000, volume_1h=40000, volume_5m=4000,
+                    volume_24h=90000, volume_1h=40000, volume_5m=25000,
                     change_1h=40, change_5m=6, buys_5m=30, sells_5m=14,
                     age_hours=0.9, age_known=True, dex="raydium")
     s = SafetyReport(ca="t", chain="solana", sources=["rugcheck"],
@@ -975,8 +977,11 @@ def test_channel_calls():
         return scoring.evaluate(market or runner(), safety, "solana",
                                 social_channels=social, tiers=TIERS)
 
-    check_true("four organic channels alert", called(3.0).should_alert)
-    check_true("two organic channels alert", called(2.0).should_alert)
+    # Channel calls are filtered from alerts now: social_call signals won
+    # 2.0% (n=788). They are still tracked.
+    check_true("four organic channels no longer alert", not called(3.0).should_alert)
+    check_true("two organic channels no longer alert", not called(2.0).should_alert)
+    check_true("but consensus is still tracked", called(3.0).should_track)
     check_true("one channel is not consensus", not called(1.0).should_alert)
     check_true("a single channel is not consensus",
                not called(1.0).should_alert)
@@ -993,7 +998,7 @@ def test_channel_calls():
     # the score lands below the discovery floor made this depend on the
     # session — the same token scores fifteen points higher at PEAK.
     low = called(2.0)
-    check_true("consensus alerts regardless of score", low.should_alert)
+    check_true("consensus is filtered from alerts", not low.should_alert)
     check_true("score still computed", low.conviction.score > 0)
 
 
@@ -1335,7 +1340,7 @@ def test_winner_recovery():
     winner = TokenMarket(ca="u", chain="bsc", name="央视抽象吉祥物",
                          symbol="周一来", liquidity_usd=35000, fdv=77899,
                          market_cap=77899, volume_24h=200000,
-                         volume_1h=90000, volume_5m=7000, change_5m=12,
+                         volume_1h=90000, volume_5m=60000, change_5m=12,
                          change_1h=140, buys_5m=70, sells_5m=30,
                          age_hours=0.65, age_known=True, dex="uniswap")
     ev = scoring.evaluate(winner, SafetyReport(ca="u", chain="bsc"), "bsc")
@@ -2543,7 +2548,7 @@ def test_arc_ready_when_enabled():
         market = TokenMarket(ca="0x" + "b" * 40, chain="arc", name="T",
                              symbol="T", liquidity_usd=40000, fdv=90000,
                              market_cap=90000, volume_24h=200000,
-                             volume_1h=90000, volume_5m=6000, change_5m=6,
+                             volume_1h=90000, volume_5m=60000, change_5m=6,
                              change_1h=70, buys_5m=60, sells_5m=20,
                              age_hours=0.6, age_known=True, dex="arcdex")
         ev = scoring.evaluate(market,
@@ -3068,7 +3073,7 @@ def test_no_activity_is_the_strongest_signal():
     def flags(buys, sells):
         m = TokenMarket(ca="x", chain="base", name="T", symbol="T",
                         liquidity_usd=40000, fdv=90000, market_cap=90000,
-                        volume_24h=200000, volume_1h=90000, volume_5m=6000,
+                        volume_24h=200000, volume_1h=90000, volume_5m=60000,
                         change_5m=6, change_1h=70, buys_5m=buys,
                         sells_5m=sells, age_hours=0.6, age_known=True,
                         dex="uniswap")
@@ -3466,7 +3471,13 @@ def main():
                                  social_channels=3, smart_wallets=2)
     print(f"\n  STRONG -> {ev_strong.summary()}")
     print(f"  breakdown: {ev_strong.conviction.explain()}")
-    check_true("STRONG alerts", ev_strong.should_alert)
+    # This call passes social_channels=3. Tokens a channel had mentioned
+    # won 1.3-4.3%, so channel-mentioned signals are filtered now.
+    check_true("STRONG with channel mentions is filtered", not ev_strong.should_alert)
+    check("and the reason is recorded", ev_strong.filter_failures, ["channel_mention"])
+    ev_strong_organic = scoring.evaluate(STRONG, STRONG_SAFETY, "solana",
+                                         smart_wallets=2)
+    check_true("STRONG without mentions alerts", ev_strong_organic.should_alert)
     check_true("STRONG scores HIGH", ev_strong.conviction.band in ("HIGH", "GOOD"))
 
     ev_reddit = scoring.evaluate(REDDIT, REDDIT_SAFETY, "robinhood")

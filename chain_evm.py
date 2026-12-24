@@ -51,11 +51,29 @@ class EvmAdapter(ChainAdapter):
         # Holder distribution is the field we refuse to guess at.
         if rep.top_holder_pct is None and self.blockscout:
             self._apply_blockscout_holders(rep, ca, pair_address)
+
+        # Clusters used to run only when GoPlus had NOT returned holders,
+        # which is rare, and the lookup itself referenced self.chain, which
+        # does not exist (the attribute is self.key) — so the error was
+        # swallowed and no EVM cluster was ever recorded: cluster_wallets is
+        # empty on 100% of EVM rows in the export.
+        if self.blockscout:
             self._apply_clusters(rep, ca, pair_address or "")
 
         for f in ("top_holder_pct", "lp_locked_pct"):
             if getattr(rep, f) is None and f not in rep.unavailable:
                 rep.unavailable.append(f)
+
+        # Same holder-concentration rejects Solana applies. EVM only scored
+        # them as penalties. Unknown values reject nothing.
+        if config.SAFETY.get("evm_holder_hard_reject", True):
+            if (rep.top_holder_pct is not None
+                    and rep.top_holder_pct > config.SAFETY["max_top_holder_pct"]):
+                rep.hard_rejects.append(
+                    f"top_holder_{rep.top_holder_pct:.0f}pct")
+            if (rep.top10_pct is not None
+                    and rep.top10_pct > config.SAFETY["max_top10_pct"]):
+                rep.hard_rejects.append(f"top10_{rep.top10_pct:.0f}pct")
 
         return self.apply_common_gates(rep)
 
@@ -279,10 +297,10 @@ class EvmAdapter(ChainAdapter):
         """
         try:
             from store import store
-            key = f"{self.chain}:{ca}"
+            key = f"{self.key}:{ca}"
             rows = store.select("token_clusters", {
                 "select": "wallets,supply_pct,how",
-                "ca": f"eq.{ca}", "chain": f"eq.{self.chain}", "limit": "1"})
+                "ca": f"eq.{ca}", "chain": f"eq.{self.key}", "limit": "1"})
             if rows:
                 row = rows[0]
                 if row.get("wallets"):
@@ -294,9 +312,9 @@ class EvmAdapter(ChainAdapter):
 
             import clusters as cluster_mod
             found = cluster_mod.evm_clusters(
-                self.chain, ca, exclude={pair_address} if pair_address else None)
+                self.key, ca, exclude={pair_address} if pair_address else None)
             top = cluster_mod.worst(found)
-            payload = {"ca": ca, "chain": self.chain,
+            payload = {"ca": ca, "chain": self.key,
                        "wallets": top.size if top else 0,
                        "supply_pct": round(top.supply_pct, 2) if top else 0.0,
                        "how": top.how if top else ""}

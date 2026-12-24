@@ -168,7 +168,16 @@ def classify_tier(m: TokenMarket, chain: str,
 
         # Under an hour old there is no separate hourly figure — the 24h
         # number is the token's whole life, so it is the honest fallback.
-        vol_1h = m.volume_1h if m.volume_1h > 0 else m.volume_24h
+        # For an older token a zero hourly figure means nothing traded in
+        # the last hour, and falling back to the 24h total let four
+        # zero-volume channel calls through on 16 Nov. Only young (or
+        # unknown-age) tokens may use the fallback.
+        if m.volume_1h > 0:
+            vol_1h = m.volume_1h
+        elif (not m.age_known) or m.age_hours < 1.0:
+            vol_1h = m.volume_24h
+        else:
+            vol_1h = 0.0
         turnover = (vol_1h / m.liquidity_usd) if m.liquidity_usd > 0 else 0.0
 
         if m.liquidity_usd < t["min_liquidity"]:
@@ -361,6 +370,9 @@ class Evaluation:
     from_watchlist: bool = False
     called_by: list = field(default_factory=list)
     mute_reason: Optional[str] = None
+    # Earlier recorded signals for this token. None = not looked up.
+    prior_signals: Optional[int] = None
+    filter_failures: list = field(default_factory=list)
 
     @property
     def should_track(self) -> bool:
@@ -378,8 +390,11 @@ class Evaluation:
             # Consensus is the signal, not the score. Safety, scam checks and
             # the tier gate have already run — one channel posting into the
             # void is all this needs to exclude.
-            return (self.conviction.social_channels
-                    >= config.VELOCITY_MIN_CHANNELS)
+            if (self.conviction.social_channels
+                    < config.VELOCITY_MIN_CHANNELS):
+                return False
+            self.filter_failures = selection_failures(self)
+            return not self.filter_failures
         # 525 closed trades at 12.6% against a 22% baseline, average peak 8.
         # Ninety-nine still reached the phone because a -12 penalty was not
         # enough to clear the floors. Tracked and graded as before; it simply
@@ -390,7 +405,12 @@ class Evaluation:
 
         floor = config.CONVICTION["min_to_alert_by_tier"].get(
             self.tier.tier, config.CONVICTION["min_to_alert"])
-        return self.conviction.score >= floor
+        if self.conviction.score < floor:
+            return False
+        # Selection filters run last, on every alert path, because every
+        # path decides through should_alert.
+        self.filter_failures = selection_failures(self)
+        return not self.filter_failures
 
     def summary(self) -> str:
         if self.rejected_by:
@@ -468,3 +488,127 @@ def evaluate(m: TokenMarket, safety: SafetyReport, chain: str,
         return ev
 
     return ev
+
+
+# ── ALERT SELECTION FILTERS ───────────────────────────────────────
+# See config.ALERT_FILTERS for the thresholds and the evidence.
+
+def volume_acceleration(m: TokenMarket) -> Optional[float]:
+    """
+    Last-5-minute volume against the token's 24h average pace.
+
+    None when either figure was not reported. The parsers store an absent
+    volume as 0.0, so 0 is treated as "no reading", not as "no trading".
+    """
+    if not m.volume_5m or m.volume_5m <= 0:
+        return None
+    if not m.volume_24h or m.volume_24h <= 0:
+        return None
+    return m.volume_5m * 288.0 / m.volume_24h
+
+
+def buy_share_5m(m: TokenMarket) -> Optional[float]:
+    """Share of the last 5 minutes' trades that were buys, or None."""
+    b, s = m.buys_5m, m.sells_5m
+    if b is None or s is None:
+        return None
+    total = b + s
+    if total <= 0:
+        return None
+    return b / total
+
+
+def selection_failures(ev: "Evaluation") -> list[str]:
+    """
+    Reasons this signal must not reach Telegram, beyond the existing gates.
+
+    Empty list = allowed. Called from should_alert, so it covers the main
+    scan, watchlist revivals and channel calls alike.
+    """
+    F = getattr(config, "ALERT_FILTERS", None) or {}
+    if not F.get("enabled", False):
+        return []
+    m = ev.market
+    fails: list[str] = []
+
+    trades = None
+    if m.buys_5m is not None and m.sells_5m is not None:
+        trades = (m.buys_5m or 0) + (m.sells_5m or 0)
+
+    # No trades in 5m. Zero trades and unreported counts look the same in
+    # storage, so this only fires when some other 5m figure shows the feed
+    # was reporting: it cannot tell "nobody traded" from "not reported"
+    # otherwise, and absence is not a reading.
+    if F.get("block_no_trades_5m") and trades == 0 and (m.volume_5m or 0) > 0:
+        fails.append("no_trades_5m")
+
+    # A zero 5m volume together with zero 5m trades is a real "nothing
+    # traded" reading: 317 graded signals, 0.9% win. A zero 5m volume with
+    # trades reported, or with the 5m fields absent (August rows), is not
+    # trusted either way and counts as no reading.
+    v5_zero_dead = (not m.volume_5m) and trades == 0 and \
+        (m.buys_5m is not None) and (m.volume_24h or 0) > 0
+    floor_5m = F.get("min_volume_5m") or 0
+    if floor_5m:
+        if m.volume_5m and m.volume_5m > 0:
+            if m.volume_5m < floor_5m:
+                fails.append(f"volume_5m ${m.volume_5m:,.0f} < ${floor_5m:,.0f}")
+        elif v5_zero_dead:
+            fails.append("volume_5m $0 with no trades")
+        elif F.get("low_volume_5m_on_missing"):
+            fails.append("volume_5m not reported")
+
+    max_share = F.get("max_buy_share_5m")
+    share = buy_share_5m(m)
+    if max_share and share is not None and share >= max_share:
+        fails.append(f"buy_share_5m {share:.0%}")
+
+    if F.get("block_channel_calls"):
+        if ev.tier.tier == "social_call" or getattr(ev, "called_by", None):
+            fails.append("channel_call")
+        elif (ev.conviction.social_channels or 0) > 0:
+            fails.append("channel_mention")
+
+    if F.get("block_repeat_signals"):
+        prior = getattr(ev, "prior_signals", None)
+        # Unknown history does not exclude.
+        if prior is not None and prior > 0:
+            fails.append(f"repeat_signal #{prior + 1}")
+
+    max_age = F.get("max_age_hours")
+    if max_age and m.age_known and m.age_hours >= max_age:
+        fails.append(f"age {m.age_hours:.1f}h >= {max_age}h")
+
+    dex = (m.dex or "").lower()
+    if dex and dex in {v.lower() for v in F.get("blocked_venues") or ()}:
+        fails.append(f"venue {m.dex}")
+
+    text = f"{m.name or ''}"
+    for pat in F.get("blocked_name_patterns") or ():
+        if re.search(pat, text, re.IGNORECASE):
+            fails.append("tokenised_stock_or_etf")
+            break
+
+    lf = (m.liquidity_usd / m.fdv) if (m.fdv and m.fdv > 0) else None
+    hard_lf = F.get("max_liquidity_fdv_ratio_hard")
+    if hard_lf and lf is not None and lf >= hard_lf:
+        fails.append(f"liquidity/fdv {lf:.2f} >= {hard_lf}")
+
+    min_accel = F.get("min_volume_accel")
+    if min_accel:
+        accel = volume_acceleration(m)
+        if accel is None and v5_zero_dead and (m.volume_24h or 0) > 0:
+            accel = 0.0          # nothing traded in 5m is 0x, not unknown
+        if accel is None:
+            # 5m fields were not stored before September. Unknown does not
+            # exclude unless configured to.
+            if F.get("accel_on_missing"):
+                fails.append("volume acceleration unknown")
+        elif accel < min_accel:
+            fails.append(f"volume_accel {accel:.0f}x < {min_accel}x")
+
+    max_lf = F.get("max_liquidity_fdv_ratio")
+    if max_lf and lf is not None and lf >= max_lf:
+        fails.append(f"liquidity/fdv {lf:.2f} >= {max_lf}")
+
+    return fails

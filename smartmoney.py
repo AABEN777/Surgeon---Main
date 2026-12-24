@@ -82,6 +82,44 @@ def _solana_recent_buys(wallet: str, window_seconds: int) -> set[str]:
     return bought
 
 
+def _evm_recent_buys(chain: str, wallet: str, window_seconds: int) -> set[str]:
+    """
+    Token contracts this EVM wallet received inside the window.
+
+    Uses the chain's Blockscout Etherscan-compatible tokentx endpoint,
+    newest first. Chains without a Blockscout instance (BSC, Monad) return
+    nothing rather than pretending to have checked.
+    """
+    base = config.CHAINS[chain].get("blockscout")
+    if not base:
+        return set()
+    data = http_get(f"{base}/api", params={
+        "module": "account",
+        "action": "tokentx",
+        "address": wallet,
+        "sort": "desc",
+        "page": 1,
+        "offset": 100,
+    }, timeout=15)
+    result = (data or {}).get("result") if isinstance(data, dict) else None
+    if not isinstance(result, list):
+        return set()
+    cutoff = time.time() - window_seconds
+    w = wallet.lower()
+    bought: set[str] = set()
+    for tx in result:
+        if not isinstance(tx, dict):
+            continue
+        if safe_float(tx.get("timeStamp")) < cutoff:
+            continue
+        if str(tx.get("to") or "").lower() != w:
+            continue
+        ca = str(tx.get("contractAddress") or "").lower()
+        if ca:
+            bought.add(ca)
+    return bought
+
+
 def recent_buys(chain: str, store=None,
                 window_seconds: int = 7200) -> dict[str, int]:
     """
@@ -104,8 +142,18 @@ def recent_buys(chain: str, store=None,
                     counts[mint] = counts.get(mint, 0) + 1
             except Exception as e:
                 log.warning("wallet %s failed: %s", w["address"][:10], e)
-    # EVM wallet tracking needs a per-chain indexer; none configured yet, so
-    # this returns empty rather than pretending to have checked.
+    # EVM: the derived wallets in smart_wallets (three on Robinhood) were
+    # loaded above and then never checked, because only Solana had a
+    # transfer lookup. They are checked through Blockscout where the chain
+    # has one. There is no outcome evidence yet that this improves win
+    # rate: smart_wallets is 0 on every exported row.
+    elif wallets and config.CHAINS[chain]["kind"] == "evm":
+        for w in wallets:
+            try:
+                for ca in _evm_recent_buys(chain, w["address"], window_seconds):
+                    counts[ca] = counts.get(ca, 0) + 1
+            except Exception as e:
+                log.warning("wallet %s failed: %s", w["address"][:10], e)
 
     _cache[chain] = (time.time(), counts)
     if counts:

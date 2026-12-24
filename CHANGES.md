@@ -581,3 +581,41 @@ extremes beat it. Needs 250+ before acting.
 
 **Social overlap.** Two tokens have ever appeared in both mentions and
 signals. Channel accuracy scoring is blocked until that reaches ~50.
+
+## Signal fixes — 24 Dec 2026 (branch signal-fixes)
+
+Evidence: the 24 Dec export, 42,874 graded signals. "Win" = WIN / BIG_WIN /
+MOON. Baseline for alerted signals: 8.64% overall, 12.28% in December.
+
+**Low volume.** No alert was below its configured hourly volume floor (0 of
+31,257 alerted rows with a 1h figure). The floors are simply low for very
+young BSC and Robinhood tokens: Robinhood first_moon asks $1,500 of 1h
+volume, $900 in PEAK hours (x0.6). Share of alerts with 24h volume under
+$10k rose from 2-5% (October to early December) to 10.0% and 11.0% in the
+weeks of 7 and 14 Dec. 283 of the 326 December alerts under $10k 1h volume
+were under 30 minutes old. Those alerts won MORE often (December: 31.8%,
+n=314) but rugged or drained 64.6%. No absolute 24h-volume floor was added,
+because it would remove winners. What was fixed: 5m volume under $500
+(2.9% win) and zero 5m volume with zero trades are excluded, and a token
+older than an hour with zero 1h volume no longer borrows its 24h volume
+(four zero-volume channel calls on 16 Nov).
+
+**Added — alert selection filters** (`config.ALERT_FILTERS`), applied in
+`should_alert`, so the main scan, revivals and channel calls all use them.
+Filtered signals are still recorded (`send_error` = `filtered:...`) and
+watched. Replay on alerted signals: 8,803 kept of 33,563, win 15.93%
+(baseline 8.64%); December 838 of 3,780, win 24.22% (baseline 12.28%).
+Remove by setting `enabled` to False.
+
+**Fixed — bugs.** Position cap skipped by revivals and channel calls;
+unsent rows starting the 3h cooldown; derived EVM smart wallets never
+checked; EVM cluster check skipped when GoPlus returned holders and broken
+by `self.chain`; no EVM top-holder/top-10 hard reject; Solana LP-zero
+exception ran before creator holdings were read; watch events keyed by
+token (migration `migrations/001_watch_events_signal_id.sql`, not applied);
+vanished-pool and no-data MAX_HOLD closes written as LOSS regardless of peak.
+
+**Not changed.** Youth bonus and conviction weights (conviction is mostly
+flat, and filtered signals are still scored as before). Exits: trailing
+stops give back a median 38 points of peak, but the export has no price
+path, so no exit change can be tested from it.
