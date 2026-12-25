@@ -307,6 +307,9 @@ SAFETY = {
     # matching where the trenches say serious traders stop looking — it sits
     # far above King's caution range so the graded warnings do the work.
     "max_top_holder_pct":   20.0,
+    # Apply the top-holder and top-10 hard rejects on EVM too. On graded EVM
+    # signals with a reading, a top holder above 20% won 3.3% (n=122).
+    "evm_holder_hard_reject": True,
     "max_top10_pct":        50.0,
     "max_creator_holds_pct": 20.0,
     "min_holder_count":      10,
@@ -816,3 +819,6 @@ WATCH = {
 # just because the token is already being tracked — that bug cost us
 # every second-moon signal in v1.
 REALERT_COOLDOWN_MINUTES = 180
+# Count only alerts that were actually sent. Below-floor and muted rows are
+# still recorded, but they no longer silence the token.
+REALERT_COOLDOWN_SENT_ONLY = True

@@ -333,7 +333,9 @@ def watch_chain(chain: str, rows: list[dict], dry_run: bool) -> WatchResult:
                               - float(row.get("alerted_at") or 0)) / 3600
                     if held_h >= config.WATCH["max_hold_hours"]:
                         store.close_position(
-                            ca, "LOSS", "MAX_HOLD",
+                            ca, classify_outcome(
+                                float(row.get("final_pnl") or 0),
+                                float(row.get("peak_pnl") or 0)), "MAX_HOLD",
                             final_pnl=float(row.get("final_pnl") or 0),
                             peak_pnl=float(row.get("peak_pnl") or 0))
                         res.closed += 1
@@ -347,8 +349,13 @@ def watch_chain(chain: str, rows: list[dict], dry_run: bool) -> WatchResult:
                     log.info("[%s] %s %s (%d/%d) — holding, not closing",
                              chain, ca[:10], gone_reason, missed, needed)
                     continue
-                store.close_position(ca, "LOSS", "RUGGED", final_pnl=-100.0,
-                                     peak_pnl=float(row.get("peak_pnl") or 0))
+                # Graded like every other close. Writing LOSS directly
+                # labelled 67 positions LOSS after they had already peaked
+                # 200%+, which classify_outcome grades MOON.
+                peak_seen = float(row.get("peak_pnl") or 0)
+                store.close_position(ca, classify_outcome(-100.0, peak_seen),
+                                     "RUGGED", final_pnl=-100.0,
+                                     peak_pnl=peak_seen)
                 res.closed += 1
                 res.fire("RUGGED")
                 if not dry_run and row.get("alert_sent"):
@@ -383,7 +390,9 @@ def watch_chain(chain: str, rows: list[dict], dry_run: bool) -> WatchResult:
                              market.price_usd)
             peak_pnl = _pnl(entry, peak_price) or 0.0
 
-            fired = store.fired_watch_events(ca)
+            fired = store.fired_watch_events(
+                ca, signal_id=row.get("id"),
+                since=float(row.get("alerted_at") or 0) or None)
 
             # Safety is only re-pulled when an event could depend on it.
             safety = None
@@ -424,7 +433,8 @@ def watch_chain(chain: str, rows: list[dict], dry_run: bool) -> WatchResult:
                 log.info("[%s] %s %s — %s%s", chain, event,
                          row.get("symbol") or ca[:10], detail,
                          "" if announced else "  [tracked only, not sent]")
-                store.mark_watch_event(ca, event, pnl)
+                store.mark_watch_event(ca, event, pnl,
+                                       signal_id=row.get("id"))
                 if not dry_run and announced:
                     alerts.send(alerts.format_watch(
                         event, row.get("name") or ca[:10], ca, pnl,

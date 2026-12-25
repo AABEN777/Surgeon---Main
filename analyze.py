@@ -65,7 +65,7 @@ def analyze(address: str) -> dict:
 
     smart = 0
     try:
-        smart = smartmoney.recent_buys(chain, store).get(address, 0)
+        smart = smartmoney.recent_buys(chain, store).get(address, smartmoney.recent_buys(chain, store).get(address.lower(), 0))
     except Exception:
         pass
 

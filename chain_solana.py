@@ -262,6 +262,20 @@ class SolanaAdapter(ChainAdapter):
             elif burned:
                 rep.lp_lock_kind = "burned"
 
+        # -- creator ----------------------------------------------
+        creator = data.get("creator")
+        if creator and creator != "11111111111111111111111111111111":
+            rep.creator = creator
+            supply = safe_float(token.get("supply"))
+            bal = safe_float(data.get("creatorBalance"))
+            if supply > 0:
+                rep.creator_holds_pct = round(bal / supply * 100, 4)
+        else:
+            rep.unavailable.append("creator")
+
+        # Moved below the creator block: creator_holds_pct is only set there,
+        # so running this earlier always saw None and the exception never
+        # fired.
         # A reading of exactly zero on a graduated pool is often "could not
         # read this pool type" rather than "the deployer holds the LP" —
         # RugCheck cannot see inside every venue pump.fun graduates into.
@@ -284,17 +298,6 @@ class SolanaAdapter(ChainAdapter):
                 rep.lp_locked_pct = None
                 rep.unavailable.append("lp_locked_pct")
                 rep.flags.append("lp_unreadable_pool")
-
-        # -- creator ----------------------------------------------
-        creator = data.get("creator")
-        if creator and creator != "11111111111111111111111111111111":
-            rep.creator = creator
-            supply = safe_float(token.get("supply"))
-            bal = safe_float(data.get("creatorBalance"))
-            if supply > 0:
-                rep.creator_holds_pct = round(bal / supply * 100, 4)
-        else:
-            rep.unavailable.append("creator")
 
         return self.apply_common_gates(rep)
 
